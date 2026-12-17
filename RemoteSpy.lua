@@ -1610,14 +1610,14 @@ local function Row(_param)
 	local remoteObject = useRootSelector(function(state)
 		return selectObject(state, id)
 	end)
-	local isBlocked = useRootSelector(selectBlockedRemotes)[id] == true
-	local isIgnored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local selectOutgoing = useMemo(makeSelectRemoteLogOutgoing, {})
 	local outgoing = useRootSelector(function(state)
 		return selectOutgoing(state, id)
 	end)
-	local blocked = useRootSelector(selectBlockedRemotes)[id] == true
-	local ignored = useRootSelector(selectIgnoredRemotes)[id] == true
+	local blockedMap = useRootSelector(selectBlockedRemotes)
+	local ignoredMap = useRootSelector(selectIgnoredRemotes)
+	local blocked = if blockedMap then blockedMap[id] == true else false
+	local ignored = if ignoredMap then ignoredMap[id] == true else false
 	local _binding = useGroupMotor({ 1, 0 })
 	local transparency = _binding[1]
 	local setGoal = _binding[2]
@@ -1804,8 +1804,10 @@ local function Header(_param)
 	local remoteObject = useRootSelector(function(state)
 		return selectObject(state, id)
 	end)
-	local isBlocked = useRootSelector(selectBlockedRemotes)[id] == true
-	local isIgnored = useRootSelector(selectIgnoredRemotes)[id] == true
+	local blockedMap = useRootSelector(selectBlockedRemotes)
+	local ignoredMap = useRootSelector(selectIgnoredRemotes)
+	local isBlocked = if blockedMap then blockedMap[id] == true else false
+	local isIgnored = if ignoredMap then ignoredMap[id] == true else false
 	local _binding = useGroupMotor({ 0.94, 0 })
 	local deleteTransparency = _binding[1]
 	local setDeleteTransparency = _binding[2]
@@ -1971,8 +1973,6 @@ local function Logger(_param)
 	local outgoing = useRootSelector(function(state)
 		return selectOutgoing(state, id)
 	end)
-	local blocked = useRootSelector(selectBlockedRemotes)[id] == true
-	local ignored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local selection = useRootSelector(selectSignalIdSelected)
 	local selectionOrder = useMemo(function()
 		local _result = outgoing
