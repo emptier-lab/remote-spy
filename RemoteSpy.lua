@@ -182,7 +182,9 @@ local TS = require(script.Parent.include.RuntimeLib)
 local Roact = TS.import(script, TS.getModule(script, "@rbxts", "roact").src)
 local Provider = TS.import(script, TS.getModule(script, "@rbxts", "roact-rodux-hooked").out).Provider
 local App = TS.import(script, script.Parent, "components", "App").default
-local IS_LOADED = TS.import(script, script.Parent, "constants").IS_LOADED
+local _constants = TS.import(script, script.Parent, "constants")
+local IS_LOADED = _constants.IS_LOADED
+local IS_UNHOOK = _constants.IS_UNHOOK
 local _store = TS.import(script, script.Parent, "store")
 local changed = _store.changed
 local configureStore = _store.configureStore
@@ -201,6 +203,11 @@ local tree = Roact.mount(Roact.createElement(Provider, {
 }))
 changed(selectIsClosing, function(active)
 	if active then
+		local unhook = getGlobal(IS_UNHOOK)
+		if type(unhook) == "function" then
+			pcall(unhook)
+			setGlobal(IS_UNHOOK, nil)
+		end
 		Roact.unmount(tree)
 		setGlobal(IS_LOADED, false)
 		task.defer(function()
@@ -436,6 +443,22 @@ local function ActionBar()
 			}),
 			Roact.createElement(ActionLine),
 			Roact.createElement(ActionButton, {
+				id = "replay",
+				icon = "rbxassetid://9887978919",
+				caption = "Replay",
+			}),
+			Roact.createElement(ActionButton, {
+				id = "block",
+				icon = "rbxassetid://9887696922",
+				caption = "Block",
+			}),
+			Roact.createElement(ActionButton, {
+				id = "ignore",
+				icon = "rbxassetid://9896553856",
+				caption = "Ignore",
+			}),
+			Roact.createElement(ActionLine),
+			Roact.createElement(ActionButton, {
 				id = "traceback",
 				icon = "rbxassetid://9887697255",
 				caption = "Traceback",
@@ -468,7 +491,10 @@ local Roact = TS.import(script, TS.getModule(script, "@rbxts", "roact").src)
 local _tab_group = TS.import(script, script.Parent.Parent.Parent, "reducers", "tab-group")
 local TabType = _tab_group.TabType
 local deleteTab = _tab_group.deleteTab
+local navigateTab = _tab_group.navigateTab
 local selectActiveTab = _tab_group.selectActiveTab
+local selectCanNavigateNext = _tab_group.selectCanNavigateNext
+local selectCanNavigatePrevious = _tab_group.selectCanNavigatePrevious
 local _utils = TS.import(script, script.Parent, "utils")
 local codifyOutgoingSignal = _utils.codifyOutgoingSignal
 local stringifyRemote = _utils.stringifyRemote
@@ -480,6 +506,9 @@ local makeSelectRemoteLog = _remote_log.makeSelectRemoteLog
 local removeOutgoingSignal = _remote_log.removeOutgoingSignal
 local selectRemoteIdSelected = _remote_log.selectRemoteIdSelected
 local selectSignalSelected = _remote_log.selectSignalSelected
+local toggleBlockRemote = _remote_log.toggleBlockRemote
+local toggleIgnoreRemote = _remote_log.toggleIgnoreRemote
+local setTracebackCallStack = TS.import(script, script.Parent.Parent.Parent, "reducers", "traceback").setTracebackCallStack
 local _roact_hooked = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out)
 local pure = _roact_hooked.pure
 local useEffect = _roact_hooked.useEffect
@@ -500,6 +529,21 @@ local function ActionBarEffects()
 		return if remoteId ~= nil then selectRemoteLog(state, remoteId) else nil
 	end)
 	local signal = useRootSelector(selectSignalSelected)
+	local canPrev = useRootSelector(selectCanNavigatePrevious)
+	local canNext = useRootSelector(selectCanNavigateNext)
+	useEffect(function()
+		if signal and signal.traceback then
+			dispatch(setTracebackCallStack(signal.traceback))
+		else
+			dispatch(setTracebackCallStack({}))
+		end
+	end, { signal })
+	useActionEffect("navigatePrevious", function()
+		dispatch(navigateTab(-1))
+	end)
+	useActionEffect("navigateNext", function()
+		dispatch(navigateTab(1))
+	end)
 	useActionEffect("copy", function()
 		if remote then
 			local _result = setclipboard
@@ -574,6 +618,40 @@ local function ActionBarEffects()
 			dispatch(removeOutgoingSignal(signal.remoteId, signal.id))
 		end
 	end)
+	useActionEffect("replay", function()
+		if signal and signal.remote then
+			local params = signal.parameters or {}
+			local count = if type(params.n) == "number" then params.n else #params
+			task.spawn(function()
+				if signal.remote:IsA("RemoteEvent") or signal.remote:IsA("UnreliableRemoteEvent") then
+					if signal.direction == "incoming" and firesignal then
+						firesignal(signal.remote.OnClientEvent, table.unpack(params, 1, count))
+					else
+						signal.remote:FireServer(table.unpack(params, 1, count))
+					end
+				elseif signal.remote:IsA("RemoteFunction") then
+					signal.remote:InvokeServer(table.unpack(params, 1, count))
+				end
+			end)
+		end
+	end)
+	useActionEffect("block", function()
+		local targetId = if remote then remote.id elseif signal then signal.remoteId elseif currentTab and currentTab.type ~= TabType.Home then currentTab.id else nil
+		if targetId then
+			dispatch(toggleBlockRemote(targetId))
+		end
+	end)
+	useActionEffect("ignore", function()
+		local targetId = if remote then remote.id elseif signal then signal.remoteId elseif currentTab and currentTab.type ~= TabType.Home then currentTab.id else nil
+		if targetId then
+			dispatch(toggleIgnoreRemote(targetId))
+		end
+	end)
+	useActionEffect("traceback", function()
+		if signal and signal.traceback then
+			dispatch(setTracebackCallStack(signal.traceback))
+		end
+	end)
 	useEffect(function()
 		local remoteEnabled = remoteId ~= nil
 		local _condition = signal ~= nil
@@ -590,12 +668,17 @@ local function ActionBarEffects()
 			_result = _result.type
 		end
 		local isHome = _result == TabType.Home
+		dispatch(setActionEnabled("navigatePrevious", canPrev))
+		dispatch(setActionEnabled("navigateNext", canNext))
 		dispatch(setActionEnabled("copy", remoteEnabled or signalEnabled))
 		dispatch(setActionEnabled("save", remoteEnabled or signalEnabled))
 		dispatch(setActionEnabled("delete", remoteEnabled or signalEnabled))
+		dispatch(setActionEnabled("replay", signalEnabled))
+		dispatch(setActionEnabled("block", remoteEnabled or not isHome))
+		dispatch(setActionEnabled("ignore", remoteEnabled or not isHome))
 		dispatch(setActionEnabled("traceback", signalEnabled))
 		dispatch(setActionEnabled("copyPath", remoteEnabled or not isHome))
-	end, { remoteId == nil, signal, currentTab })
+	end, { remoteId == nil, signal, currentTab, canPrev, canNext })
 	return Roact.createFragment()
 end
 local default = pure(ActionBarEffects)
@@ -789,12 +872,20 @@ local function codifyOutgoingSignal(signal)
 	local lines = {}
 	local _arg0 = "local remote = " .. signal.pathFmt
 	table.insert(lines, _arg0)
-	local _arg0_1 = "local arguments = " .. codifyTable(signal.parameters)
+	local params = signal.parameters or {}
+	local count = if type(params.n) == "number" then params.n else #params
+	local _arg0_1 = "local arguments = " .. codifyTable(params)
 	table.insert(lines, _arg0_1)
-	if signal.remote:IsA("RemoteEvent") then
-		table.insert(lines, "remote:FireServer(unpack(arguments))")
+	if signal.direction == "incoming" then
+		if signal.remote:IsA("RemoteEvent") or signal.remote:IsA("UnreliableRemoteEvent") then
+			table.insert(lines, string.format("firesignal(remote.OnClientEvent, table.unpack(arguments, 1, %d))", count))
+		else
+			table.insert(lines, string.format("-- Incoming OnClientInvoke(%s)", tostring(count)))
+		end
+	elseif signal.remote:IsA("RemoteEvent") or signal.remote:IsA("UnreliableRemoteEvent") then
+		table.insert(lines, string.format("remote:FireServer(table.unpack(arguments, 1, %d))", count))
 	else
-		table.insert(lines, "local results = remote:InvokeServer(unpack(arguments))")
+		table.insert(lines, string.format("local results = remote:InvokeServer(table.unpack(arguments, 1, %d))", count))
 	end
 	return table.concat(lines, "\n\n")
 end
@@ -1012,6 +1103,15 @@ local _SidePanel = TS.import(script, script.Parent.Parent, "SidePanel")
 local SidePanel = _SidePanel.default
 local useSidePanelContext = _SidePanel.useSidePanelContext
 local pure = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out).pure
+local useMemo = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out).useMemo
+local useRootSelector = TS.import(script, script.Parent.Parent.Parent, "hooks", "use-root-store").useRootSelector
+local selectSignalSelected = TS.import(script, script.Parent.Parent.Parent, "reducers", "remote-log").selectSignalSelected
+local _function_util = TS.import(script, script.Parent.Parent.Parent, "utils", "function-util")
+local describeFunction = _function_util.describeFunction
+local stringifyFunctionSignature = _function_util.stringifyFunctionSignature
+local codify = TS.import(script, script.Parent.Parent.Parent, "utils", "codify").codify
+local formatEscapes = TS.import(script, script.Parent.Parent.Parent, "utils", "format-escapes").formatEscapes
+local Button = TS.import(script, script.Parent.Parent, "Button").default
 local Divider = function()
 	return Roact.createElement("Frame", {
 		BackgroundColor3 = Color3.new(1, 1, 1),
@@ -1021,13 +1121,89 @@ local Divider = function()
 		BorderSizePixel = 0,
 	})
 end
+local function inspectFunctionDetails(fn)
+	if type(fn) ~= "function" then
+		return { { "Status", "No Lua function captured" } }
+	end
+	local rows = {}
+	local desc = describeFunction(fn)
+	table.insert(rows, { "Signature", stringifyFunctionSignature(fn) })
+	table.insert(rows, { "Source", tostring(desc.source) })
+	if debug.getupvalues then
+		local ok, ups = pcall(debug.getupvalues, fn)
+		if ok and type(ups) == "table" then
+			local count = 0
+			for k, v in pairs(ups) do
+				count += 1
+				if count > 10 then
+					table.insert(rows, { "Upvalue ...", "truncated" })
+					break
+				end
+				table.insert(rows, { "Upval [" .. tostring(k) .. "]", formatEscapes(string.sub(codify(v, -1), 1, 80)) })
+			end
+		end
+	end
+	if debug.getconstants and (not iscclosure or not iscclosure(fn)) then
+		local ok, consts = pcall(debug.getconstants, fn)
+		if ok and type(consts) == "table" then
+			local count = 0
+			for k, v in pairs(consts) do
+				count += 1
+				if count > 10 then
+					table.insert(rows, { "Const ...", "truncated" })
+					break
+				end
+				table.insert(rows, { "Const [" .. tostring(k) .. "]", formatEscapes(string.sub(codify(v, -1), 1, 80)) })
+			end
+		end
+	end
+	return rows
+end
 local function FunctionTree()
 	local _binding = useSidePanelContext()
 	local setUpperHidden = _binding.setUpperHidden
 	local upperHidden = _binding.upperHidden
 	local upperSize = _binding.upperSize
+	local signal = useRootSelector(selectSignalSelected)
+	local targetFn = if signal then (signal.callback or (signal.traceback and signal.traceback[1])) else nil
+	local entries = useMemo(function()
+		return inspectFunctionDetails(targetFn)
+	end, { targetFn })
+	local listChildren = {
+		Roact.createElement("UIListLayout", {
+			FillDirection = "Vertical",
+			Padding = UDim.new(0, 4),
+			SortOrder = "LayoutOrder",
+		}),
+	}
+	for idx, entry in ipairs(entries) do
+		table.insert(listChildren, Roact.createElement("Frame", {
+			LayoutOrder = idx,
+			Size = UDim2.new(1, 0, 0, 26),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 0.96,
+			BorderSizePixel = 0,
+		}, {
+			Roact.createElement("UICorner", {
+				CornerRadius = UDim.new(0, 4),
+			}),
+			Roact.createElement("TextLabel", {
+				Text = entry[1] .. ": " .. entry[2],
+				Font = "Gotham",
+				TextSize = 10,
+				TextColor3 = Color3.new(1, 1, 1),
+				TextTransparency = 0.15,
+				TextXAlignment = "Left",
+				TextTruncate = "AtEnd",
+				Size = UDim2.new(1, -12, 1, 0),
+				Position = UDim2.new(0, 6, 0, 0),
+				BackgroundTransparency = 1,
+			}),
+		}))
+	end
 	return Roact.createElement(Container, {
 		size = upperSize,
+		clipChildren = true,
 	}, {
 		Roact.createElement(SidePanel.TitleBar, {
 			caption = "Function Tree",
@@ -1036,6 +1212,39 @@ local function FunctionTree()
 				return setUpperHidden(not upperHidden)
 			end,
 		}),
+		not upperHidden and Roact.createElement(Button, {
+			onClick = function()
+				if setclipboard then
+					local lines = {}
+					for _, e in ipairs(entries) do
+						table.insert(lines, e[1] .. ": " .. e[2])
+					end
+					setclipboard(table.concat(lines, "\n"))
+				end
+			end,
+			size = UDim2.new(0, 46, 0, 20),
+			position = UDim2.new(1, -36, 0, 10),
+			anchorPoint = Vector2.new(1, 0),
+			transparency = 0.92,
+			cornerRadius = UDim.new(0, 4),
+		}, {
+			Roact.createElement("TextLabel", {
+				Text = "Copy",
+				Font = "Gotham",
+				TextSize = 10,
+				TextColor3 = Color3.new(1, 1, 1),
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+			}),
+		}),
+		not upperHidden and Roact.createElement("ScrollingFrame", {
+			Size = UDim2.new(1, -16, 1, -44),
+			Position = UDim2.new(0, 8, 0, 38),
+			CanvasSize = UDim2.new(0, 0, 0, #entries * 30 + 8),
+			ScrollBarThickness = 2,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+		}, listChildren),
 		Roact.createElement(Divider),
 	})
 end
@@ -1153,7 +1362,7 @@ local function MainWindow()
 				onClose = function()
 					return dispatch(activateAction("close"))
 				end,
-				caption = '<font color="#FFFFFF">RemoteSpy</font>    <font color="#B2B2B2">' .. ("0.2.0-alpha" .. "</font>"),
+				caption = '<font color="#FFFFFF">RemoteSpy</font>    <font color="#B2B2B2">' .. ("0.4.0-alpha" .. "</font>"),
 				captionTransparency = 0.1,
 				icon = "rbxassetid://9886981409",
 			}),
@@ -1212,16 +1421,23 @@ local pure = _roact_hooked.pure
 local useEffect = _roact_hooked.useEffect
 local _remote_log = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log")
 local selectRemoteIdSelected = _remote_log.selectRemoteIdSelected
-local selectRemoteLogIds = _remote_log.selectRemoteLogIds
-local setRemoteSelected = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log").setRemoteSelected
+local selectFilteredRemoteLogIds = _remote_log.selectFilteredRemoteLogIds
+local selectSearchQuery = _remote_log.selectSearchQuery
+local selectFilterDirection = _remote_log.selectFilterDirection
+local setRemoteSelected = _remote_log.setRemoteSelected
+local setSearchQuery = _remote_log.setSearchQuery
+local setFilterDirection = _remote_log.setFilterDirection
+local Button = TS.import(script, script.Parent.Parent.Parent, "Button").default
 local _use_root_store = TS.import(script, script.Parent.Parent.Parent.Parent, "hooks", "use-root-store")
 local useRootDispatch = _use_root_store.useRootDispatch
 local useRootSelector = _use_root_store.useRootSelector
 local function Home(_param)
 	local pageSelected = _param.pageSelected
 	local dispatch = useRootDispatch()
-	local remoteLogIds = useRootSelector(selectRemoteLogIds)
+	local remoteLogIds = useRootSelector(selectFilteredRemoteLogIds)
 	local selection = useRootSelector(selectRemoteIdSelected)
+	local searchQuery = useRootSelector(selectSearchQuery)
+	local filterDirection = useRootSelector(selectFilterDirection)
 	useEffect(function()
 		local _value = not pageSelected and selection
 		if _value ~= "" and _value then
@@ -1237,8 +1453,9 @@ local function Home(_param)
 	local _attributes = {
 		ScrollBarThickness = 0,
 		ScrollBarImageTransparency = 1,
-		CanvasSize = UDim2.new(0, 0, 0, (#remoteLogIds + 1) * (64 + 4)),
-		Size = UDim2.new(1, 0, 1, 0),
+		CanvasSize = UDim2.new(0, 0, 0, (#remoteLogIds + 1) * (64 + 4) + 38),
+		Size = UDim2.new(1, 0, 1, -38),
+		Position = UDim2.new(0, 0, 0, 38),
 		BorderSizePixel = 0,
 		BackgroundTransparency = 1,
 	}
@@ -1246,7 +1463,7 @@ local function Home(_param)
 		Roact.createElement("UIPadding", {
 			PaddingLeft = UDim.new(0, 12),
 			PaddingRight = UDim.new(0, 12),
-			PaddingTop = UDim.new(0, 12),
+			PaddingTop = UDim.new(0, 4),
 		}),
 		Roact.createElement(Selection, {
 			height = 64,
@@ -1267,7 +1484,67 @@ local function Home(_param)
 	end)) do
 		_children[_k] = _v
 	end
-	return Roact.createElement("ScrollingFrame", _attributes, _children)
+	local makeFilterBtn = function(label, dir, xOffset)
+		local isActive = filterDirection == dir
+		return Roact.createElement(Button, {
+			onClick = function()
+				dispatch(setFilterDirection(dir))
+			end,
+			size = UDim2.new(0, 44, 0, 26),
+			position = UDim2.new(1, xOffset, 0, 6),
+			anchorPoint = Vector2.new(1, 0),
+			transparency = if isActive then 0.86 else 0.96,
+			cornerRadius = UDim.new(0, 4),
+		}, {
+			Roact.createElement("TextLabel", {
+				Text = label,
+				Font = if isActive then "GothamBold" else "Gotham",
+				TextSize = 10,
+				TextColor3 = if isActive then Color3.fromHex("#4CC2FF") else Color3.new(1, 1, 1),
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+			}),
+		})
+	end
+	return Roact.createFragment({
+		Roact.createElement("Frame", {
+			Size = UDim2.new(1, -24, 0, 38),
+			Position = UDim2.new(0, 12, 0, 0),
+			BackgroundTransparency = 1,
+		}, {
+			Roact.createElement("Frame", {
+				Size = UDim2.new(1, -148, 0, 26),
+				Position = UDim2.new(0, 0, 0, 6),
+				BackgroundColor3 = Color3.new(1, 1, 1),
+				BackgroundTransparency = 0.95,
+				BorderSizePixel = 0,
+			}, {
+				Roact.createElement("UICorner", {
+					CornerRadius = UDim.new(0, 4),
+				}),
+				Roact.createElement("TextBox", {
+					Text = searchQuery,
+					PlaceholderText = "Search remotes...",
+					PlaceholderColor3 = Color3.fromRGB(160, 160, 160),
+					Font = "Gotham",
+					TextSize = 11,
+					TextColor3 = Color3.new(1, 1, 1),
+					TextXAlignment = "Left",
+					ClearTextOnFocus = false,
+					Size = UDim2.new(1, -16, 1, 0),
+					Position = UDim2.new(0, 8, 0, 0),
+					BackgroundTransparency = 1,
+					[Roact.Change.Text] = function(rbx)
+						dispatch(setSearchQuery(rbx.Text))
+					end,
+				}),
+			}),
+			makeFilterBtn("All", "all", -96),
+			makeFilterBtn("Out", "outgoing", -48),
+			makeFilterBtn("In", "incoming", 0),
+		}),
+		Roact.createElement("ScrollingFrame", _attributes, _children),
+	})
 end
 local default = pure(Home)
 return {
@@ -1294,6 +1571,8 @@ local _remote_log = TS.import(script, script.Parent.Parent.Parent.Parent, "reduc
 local makeSelectRemoteLogObject = _remote_log.makeSelectRemoteLogObject
 local makeSelectRemoteLogOutgoing = _remote_log.makeSelectRemoteLogOutgoing
 local makeSelectRemoteLogType = _remote_log.makeSelectRemoteLogType
+local selectBlockedRemotes = _remote_log.selectBlockedRemotes
+local selectIgnoredRemotes = _remote_log.selectIgnoredRemotes
 local multiply = TS.import(script, script.Parent.Parent.Parent.Parent, "utils", "number-util").multiply
 local _roact_hooked = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out)
 local pure = _roact_hooked.pure
@@ -1331,10 +1610,14 @@ local function Row(_param)
 	local remoteObject = useRootSelector(function(state)
 		return selectObject(state, id)
 	end)
+	local isBlocked = useRootSelector(selectBlockedRemotes)[id] == true
+	local isIgnored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local selectOutgoing = useMemo(makeSelectRemoteLogOutgoing, {})
 	local outgoing = useRootSelector(function(state)
 		return selectOutgoing(state, id)
 	end)
+	local blocked = useRootSelector(selectBlockedRemotes)[id] == true
+	local ignored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local _binding = useGroupMotor({ 1, 0 })
 	local transparency = _binding[1]
 	local setGoal = _binding[2]
@@ -1410,7 +1693,12 @@ local function Row(_param)
 			BackgroundTransparency = 1,
 		}),
 		Roact.createElement("TextLabel", {
-			Text = formatEscapes(if outgoing and #outgoing > 0 then remoteObject.Name .. (" • " .. tostring(#outgoing)) else remoteObject.Name),
+			Text = formatEscapes(
+				(if outgoing and #outgoing > 0 then remoteObject.Name .. (" • " .. tostring(#outgoing)) else remoteObject.Name)
+				.. (if remoteObject:IsA("UnreliableRemoteEvent") then " [UNRELIABLE]" else "")
+				.. (if blocked then " [BLOCKED]" else "")
+				.. (if ignored then " [IGNORED]" else "")
+			),
 			Font = "Gotham",
 			TextColor3 = Color3.new(1, 1, 1),
 			TextTransparency = foregroundTransparency,
@@ -1474,10 +1762,14 @@ local _flipper = TS.import(script, TS.getModule(script, "@rbxts", "flipper").src
 local Instant = _flipper.Instant
 local Spring = _flipper.Spring
 local TabType = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "tab-group").TabType
-local clearOutgoingSignals = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log").clearOutgoingSignals
+local _remote_log = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log")
+local clearOutgoingSignals = _remote_log.clearOutgoingSignals
+local toggleBlockRemote = _remote_log.toggleBlockRemote
+local toggleIgnoreRemote = _remote_log.toggleIgnoreRemote
+local selectBlockedRemotes = _remote_log.selectBlockedRemotes
+local selectIgnoredRemotes = _remote_log.selectIgnoredRemotes
 local formatEscapes = TS.import(script, script.Parent.Parent.Parent.Parent, "utils", "format-escapes").formatEscapes
 local getInstancePath = TS.import(script, script.Parent.Parent.Parent.Parent, "utils", "instance-util").getInstancePath
-local _remote_log = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log")
 local makeSelectRemoteLogObject = _remote_log.makeSelectRemoteLogObject
 local makeSelectRemoteLogType = _remote_log.makeSelectRemoteLogType
 local _roact_hooked = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out)
@@ -1512,6 +1804,8 @@ local function Header(_param)
 	local remoteObject = useRootSelector(function(state)
 		return selectObject(state, id)
 	end)
+	local isBlocked = useRootSelector(selectBlockedRemotes)[id] == true
+	local isIgnored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local _binding = useGroupMotor({ 0.94, 0 })
 	local deleteTransparency = _binding[1]
 	local setDeleteTransparency = _binding[2]
@@ -1533,6 +1827,46 @@ local function Header(_param)
 	}, {
 		Roact.createElement("UICorner", {
 			CornerRadius = UDim.new(0, 4),
+		}),
+		Roact.createElement(Button, {
+			onClick = function()
+				dispatch(toggleBlockRemote(id))
+			end,
+			anchorPoint = Vector2.new(1, 0),
+			size = UDim2.new(0, 68, 0, 28),
+			position = UDim2.new(1, -186, 0, 18),
+			background = if isBlocked then Color3.fromHex("#F87171") else Color3.new(1, 1, 1),
+			transparency = if isBlocked then 0.78 else 0.94,
+			cornerRadius = UDim.new(0, 4),
+		}, {
+			Roact.createElement("TextLabel", {
+				Text = if isBlocked then "Unblock" else "Block",
+				Font = "Gotham",
+				TextColor3 = Color3.new(1, 1, 1),
+				TextSize = 11,
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+			}),
+		}),
+		Roact.createElement(Button, {
+			onClick = function()
+				dispatch(toggleIgnoreRemote(id))
+			end,
+			anchorPoint = Vector2.new(1, 0),
+			size = UDim2.new(0, 64, 0, 28),
+			position = UDim2.new(1, -116, 0, 18),
+			background = if isIgnored then Color3.fromHex("#FBBF24") else Color3.new(1, 1, 1),
+			transparency = if isIgnored then 0.78 else 0.94,
+			cornerRadius = UDim.new(0, 4),
+		}, {
+			Roact.createElement("TextLabel", {
+				Text = if isIgnored then "Unignore" else "Ignore",
+				Font = "Gotham",
+				TextColor3 = Color3.new(1, 1, 1),
+				TextSize = 11,
+				Size = UDim2.new(1, 0, 1, 0),
+				BackgroundTransparency = 1,
+			}),
 		}),
 		Roact.createElement(Button, {
 			onClick = function()
@@ -1637,6 +1971,8 @@ local function Logger(_param)
 	local outgoing = useRootSelector(function(state)
 		return selectOutgoing(state, id)
 	end)
+	local blocked = useRootSelector(selectBlockedRemotes)[id] == true
+	local ignored = useRootSelector(selectIgnoredRemotes)[id] == true
 	local selection = useRootSelector(selectSignalIdSelected)
 	local selectionOrder = useMemo(function()
 		local _result = outgoing
@@ -1784,8 +2120,20 @@ local Roact = TS.import(script, TS.getModule(script, "@rbxts", "roact").src)
 local RowCaption = TS.import(script, script.Parent, "RowCaption").default
 local RowDoubleCaption = TS.import(script, script.Parent, "RowDoubleCaption").default
 local RowLine = TS.import(script, script.Parent, "RowLine").default
+local Button = TS.import(script, script.Parent.Parent.Parent.Parent, "Button").default
 local stringifySignalTraceback = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "reducers", "remote-log").stringifySignalTraceback
+local setScriptViewer = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "reducers", "remote-log").setScriptViewer
+local _tab_group = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "reducers", "tab-group")
+local TabType = _tab_group.TabType
+local createTabColumn = _tab_group.createTabColumn
+local pushTab = _tab_group.pushTab
+local selectTab = _tab_group.selectTab
+local setActiveTab = _tab_group.setActiveTab
+local _use_root_store = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "hooks", "use-root-store")
+local useRootDispatch = _use_root_store.useRootDispatch
+local useRootStore = _use_root_store.useRootStore
 local codify = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "utils", "codify").codify
+local codifyTable = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "utils", "codify").codifyTable
 local _function_util = TS.import(script, script.Parent.Parent.Parent.Parent.Parent, "utils", "function-util")
 local describeFunction = _function_util.describeFunction
 local stringifyFunctionSignature = _function_util.stringifyFunctionSignature
@@ -1794,21 +2142,39 @@ local getInstancePath = TS.import(script, script.Parent.Parent.Parent.Parent.Par
 local _roact_hooked = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out)
 local pure = _roact_hooked.pure
 local useMemo = _roact_hooked.useMemo
+local function dissectBuffers(list)
+	local count = if type(list.n) == "number" then list.n else #list
+	local previews = {}
+	for i = 1, math.min(count, 12) do
+		local v = list[i]
+		if typeof(v) == "buffer" then
+			local len = buffer.len(v)
+			local bytes = {}
+			for b = 0, math.min(len - 1, 23) do
+				table.insert(bytes, string.format("%02X", buffer.readu8(v, b)))
+			end
+			local raw = buffer.tostring(v)
+			local ascii = string.gsub(string.sub(raw, 1, 48), "[^%w%p ]", ".")
+			table.insert(previews, string.format("arg[%d] (%dB): %s%s | %s", i, len, table.concat(bytes, " "), if len > 24 then " .." else "", ascii))
+		end
+	end
+	return table.concat(previews, "\n")
+end
 local function stringifyTypesAndValues(list)
 	local types = {}
 	local values = {}
-	for index, value in pairs(list) do
+	local count = if type(list.n) == "number" then list.n else #list
+	for index = 1, count do
 		if index > 12 then
 			table.insert(types, "...")
 			table.insert(values, "...")
 			break
 		end
+		local value = list[index]
 		if typeof(value) == "Instance" then
-			local _className = value.ClassName
-			table.insert(types, _className)
+			table.insert(types, value.ClassName)
 		else
-			local _arg0 = typeof(value)
-			table.insert(types, _arg0)
+			table.insert(types, typeof(value))
 		end
 		local _arg0 = formatEscapes(string.sub(codify(value, -1), 1, 256))
 		table.insert(values, _arg0)
@@ -1817,6 +2183,8 @@ local function stringifyTypesAndValues(list)
 end
 local function RowBody(_param)
 	local signal = _param.signal
+	local dispatch = useRootDispatch()
+	local store = useRootStore()
 	local description = useMemo(function()
 		return describeFunction(signal.callback)
 	end, {})
@@ -1824,10 +2192,13 @@ local function RowBody(_param)
 		return stringifySignalTraceback(signal)
 	end, {})
 	local _binding = useMemo(function()
-		return stringifyTypesAndValues(signal.parameters)
+		return stringifyTypesAndValues(signal.parameters or {})
 	end, {})
 	local parameterTypes = _binding[1]
 	local parameterValues = _binding[2]
+	local bufferPreview = useMemo(function()
+		return dissectBuffers(signal.parameters or {})
+	end, {})
 	local _binding_1 = useMemo(function()
 		return if signal.returns then stringifyTypesAndValues(signal.returns) else { { "void" }, { "void" } }
 	end, {})
@@ -1890,6 +2261,101 @@ local function RowBody(_param)
 				hint = table.concat(returnTypes, "\n"),
 				description = table.concat(returnValues, "\n"),
 			})),
+			bufferPreview ~= "" and Roact.createElement(RowCaption, {
+				text = "Buffer",
+				description = bufferPreview,
+				wrapped = true,
+			}),
+			Roact.createElement("Frame", {
+				Size = UDim2.new(1, 0, 0, 30),
+				BackgroundTransparency = 1,
+			}, {
+				Roact.createElement("UIListLayout", {
+					FillDirection = "Horizontal",
+					Padding = UDim.new(0, 6),
+					VerticalAlignment = "Center",
+				}),
+				Roact.createElement(Button, {
+					onClick = function()
+						local params = signal.parameters or {}
+						local count = if type(params.n) == "number" then params.n else #params
+						task.spawn(function()
+							if signal.remote:IsA("RemoteEvent") or signal.remote:IsA("UnreliableRemoteEvent") then
+								if signal.direction == "incoming" and firesignal then
+									firesignal(signal.remote.OnClientEvent, table.unpack(params, 1, count))
+								else
+									signal.remote:FireServer(table.unpack(params, 1, count))
+								end
+							elseif signal.remote:IsA("RemoteFunction") then
+								signal.remote:InvokeServer(table.unpack(params, 1, count))
+							end
+						end)
+					end,
+					size = UDim2.new(0, 68, 0, 24),
+					transparency = 0.92,
+					cornerRadius = UDim.new(0, 4),
+				}, {
+					Roact.createElement("TextLabel", {
+						Text = "Replay",
+						Font = "Gotham",
+						TextSize = 10,
+						TextColor3 = Color3.new(1, 1, 1),
+						Size = UDim2.new(1, 0, 1, 0),
+						BackgroundTransparency = 1,
+					}),
+				}),
+				Roact.createElement(Button, {
+					onClick = function()
+						local params = signal.parameters or {}
+						local count = if type(params.n) == "number" then params.n else #params
+						local code = "local remote = " .. signal.pathFmt .. "\nlocal args = " .. codifyTable(params) .. "\n" .. (if signal.remote:IsA("RemoteFunction") then string.format("local res = remote:InvokeServer(table.unpack(args, 1, %d))", count) else string.format("remote:FireServer(table.unpack(args, 1, %d))", count))
+						if setclipboard then
+							setclipboard(code)
+						end
+					end,
+					size = UDim2.new(0, 80, 0, 24),
+					transparency = 0.92,
+					cornerRadius = UDim.new(0, 4),
+				}, {
+					Roact.createElement("TextLabel", {
+						Text = "Copy Code",
+						Font = "Gotham",
+						TextSize = 10,
+						TextColor3 = Color3.new(1, 1, 1),
+						Size = UDim2.new(1, 0, 1, 0),
+						BackgroundTransparency = 1,
+					}),
+				}),
+				Roact.createElement(Button, {
+					onClick = function()
+						local title = if signal.caller then signal.caller.Name else signal.name
+						local src
+						if signal.caller and decompile then
+							local ok, dec = pcall(decompile, signal.caller)
+							src = if ok and type(dec) == "string" then dec else "-- Failed to decompile caller"
+						else
+							src = "-- Decompiler unavailable or no caller script\nlocal remote = " .. signal.pathFmt .. "\nlocal args = " .. codifyTable(signal.parameters or {})
+						end
+						dispatch(setScriptViewer(title, src))
+						if selectTab(store:getState(), "script-viewer") == nil then
+							dispatch(pushTab(createTabColumn("script-viewer", "Script", TabType.Script, true)))
+						end
+						dispatch(setActiveTab("script-viewer"))
+					end,
+					size = UDim2.new(0, 92, 0, 24),
+					transparency = 0.92,
+					cornerRadius = UDim.new(0, 4),
+				}, {
+					Roact.createElement("TextLabel", {
+						Text = "Inspect Script",
+						Font = "Gotham",
+						TextSize = 10,
+						TextColor3 = Color3.new(1, 1, 1),
+						Size = UDim2.new(1, 0, 1, 0),
+						BackgroundTransparency = 1,
+					}),
+				}),
+			}),
 			Roact.createElement("UIPadding", {
 				PaddingLeft = UDim.new(0, 58),
 				PaddingRight = UDim.new(0, 58),
@@ -2143,7 +2609,11 @@ local function RowHeader(_param)
 			BackgroundTransparency = 1,
 		}),
 		Roact.createElement("TextLabel", {
-			Text = (if signal.caller then formatEscapes(signal.caller.Name) else "No script") .. (" • " .. stringifyFunctionSignature(signal.callback)),
+			Text = (if signal.direction == "incoming" then "[IN] " else "[OUT] ")
+				.. (if signal.isActor then "[ACTOR] " else "")
+				.. (if signal.blocked then "[BLOCKED] " else "")
+				.. (if signal.caller then formatEscapes(signal.caller.Name) else "No script")
+				.. (" • " .. stringifyFunctionSignature(signal.callback)),
 			Font = "Gotham",
 			TextColor3 = Color3.new(1, 1, 1),
 			TextTransparency = rowButton.foreground,
@@ -2395,16 +2865,101 @@ return exports
 _module("Script", "ModuleScript", "RemoteSpy.components.PageGroup.Script.Script", "RemoteSpy.components.PageGroup.Script", function () return setfenv(function() -- Compiled with roblox-ts v1.3.3
 local TS = require(script.Parent.Parent.Parent.Parent.include.RuntimeLib)
 local Container = TS.import(script, script.Parent.Parent.Parent, "Container").default
+local Button = TS.import(script, script.Parent.Parent.Parent, "Button").default
 local Roact = TS.import(script, TS.getModule(script, "@rbxts", "roact").src)
 local pure = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out).pure
+local useRootSelector = TS.import(script, script.Parent.Parent.Parent.Parent, "hooks", "use-root-store").useRootSelector
+local selectScriptViewer = TS.import(script, script.Parent.Parent.Parent.Parent, "reducers", "remote-log").selectScriptViewer
 local function Script()
+	local viewer = useRootSelector(selectScriptViewer)
 	return Roact.createElement(Container, {}, {
-		Roact.createElement("TextLabel", {
-			Text = "Script page",
-			TextSize = 30,
-			TextColor3 = Color3.new(1, 1, 1),
-			Size = UDim2.new(1, 0, 1, 0),
+		Roact.createElement("Frame", {
+			Size = UDim2.new(1, -24, 0, 36),
+			Position = UDim2.new(0, 12, 0, 8),
 			BackgroundTransparency = 1,
+		}, {
+			Roact.createElement("TextLabel", {
+				Text = viewer.title,
+				Font = "GothamBold",
+				TextSize = 13,
+				TextColor3 = Color3.new(1, 1, 1),
+				TextXAlignment = "Left",
+				Size = UDim2.new(1, -150, 1, 0),
+				BackgroundTransparency = 1,
+			}),
+			Roact.createElement(Button, {
+				onClick = function()
+					if setclipboard then
+						setclipboard(viewer.source)
+					end
+				end,
+				size = UDim2.new(0, 64, 0, 26),
+				position = UDim2.new(1, -72, 0, 5),
+				anchorPoint = Vector2.new(1, 0),
+				transparency = 0.92,
+				cornerRadius = UDim.new(0, 4),
+			}, {
+				Roact.createElement("TextLabel", {
+					Text = "Copy",
+					Font = "Gotham",
+					TextSize = 11,
+					TextColor3 = Color3.new(1, 1, 1),
+					Size = UDim2.new(1, 0, 1, 0),
+					BackgroundTransparency = 1,
+				}),
+			}),
+			Roact.createElement(Button, {
+				onClick = function()
+					if loadstring then
+						local fn = loadstring(viewer.source)
+						if fn then
+							task.spawn(fn)
+						end
+					end
+				end,
+				size = UDim2.new(0, 64, 0, 26),
+				position = UDim2.new(1, 0, 0, 5),
+				anchorPoint = Vector2.new(1, 0),
+				transparency = 0.92,
+				cornerRadius = UDim.new(0, 4),
+			}, {
+				Roact.createElement("TextLabel", {
+					Text = "Run",
+					Font = "Gotham",
+					TextSize = 11,
+					TextColor3 = Color3.new(1, 1, 1),
+					Size = UDim2.new(1, 0, 1, 0),
+					BackgroundTransparency = 1,
+				}),
+			}),
+		}),
+		Roact.createElement("ScrollingFrame", {
+			Size = UDim2.new(1, -24, 1, -56),
+			Position = UDim2.new(0, 12, 0, 48),
+			CanvasSize = UDim2.new(0, 0, 0, 2400),
+			ScrollBarThickness = 4,
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 0.7,
+			BorderSizePixel = 0,
+		}, {
+			Roact.createElement("UICorner", {
+				CornerRadius = UDim.new(0, 6),
+			}),
+			Roact.createElement("TextBox", {
+				Text = viewer.source,
+				Font = "Code",
+				TextSize = 12,
+				TextColor3 = Color3.fromRGB(225, 225, 225),
+				TextXAlignment = "Left",
+				TextYAlignment = "Top",
+				MultiLine = true,
+				TextWrapped = true,
+				TextEditable = false,
+				ClearTextOnFocus = false,
+				Size = UDim2.new(1, -16, 1, -16),
+				Position = UDim2.new(0, 8, 0, 8),
+				BackgroundTransparency = 1,
+			}),
 		}),
 	})
 end
@@ -3246,16 +3801,96 @@ local Container = TS.import(script, script.Parent.Parent, "Container").default
 local Roact = TS.import(script, TS.getModule(script, "@rbxts", "roact").src)
 local SidePanel = TS.import(script, script.Parent.Parent, "SidePanel").default
 local pure = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out).pure
+local useMemo = TS.import(script, TS.getModule(script, "@rbxts", "roact-hooked").out).useMemo
 local useSidePanelContext = TS.import(script, script.Parent.Parent, "SidePanel").useSidePanelContext
+local useRootSelector = TS.import(script, script.Parent.Parent.Parent, "hooks", "use-root-store").useRootSelector
+local selectSignalSelected = TS.import(script, script.Parent.Parent.Parent, "reducers", "remote-log").selectSignalSelected
+local _function_util = TS.import(script, script.Parent.Parent.Parent, "utils", "function-util")
+local describeFunction = _function_util.describeFunction
+local getFunctionScript = _function_util.getFunctionScript
+local stringifyFunctionSignature = _function_util.stringifyFunctionSignature
 local function Traceback()
 	local _binding = useSidePanelContext()
 	local lowerHidden = _binding.lowerHidden
 	local setLowerHidden = _binding.setLowerHidden
 	local lowerSize = _binding.lowerSize
 	local lowerPosition = _binding.lowerPosition
+	local signal = useRootSelector(selectSignalSelected)
+	local frames = useMemo(function()
+		if not signal or not signal.traceback or #signal.traceback == 0 then
+			return {}
+		end
+		local list = {}
+		for idx, fn in ipairs(signal.traceback) do
+			local desc = describeFunction(fn)
+			local srcScript = getFunctionScript(fn)
+			table.insert(list, {
+				index = idx,
+				signature = stringifyFunctionSignature(fn),
+				source = if srcScript then srcScript.Name else desc.source,
+			})
+		end
+		return list
+	end, { signal })
+	local listChildren = {
+		Roact.createElement("UIListLayout", {
+			FillDirection = "Vertical",
+			Padding = UDim.new(0, 4),
+			SortOrder = "LayoutOrder",
+		}),
+	}
+	if #frames == 0 then
+		table.insert(listChildren, Roact.createElement("TextLabel", {
+			Text = if signal then "No call stack captured" else "Select a signal to view traceback",
+			Font = "Gotham",
+			TextSize = 11,
+			TextColor3 = Color3.new(1, 1, 1),
+			TextTransparency = 0.5,
+			Size = UDim2.new(1, 0, 0, 24),
+			BackgroundTransparency = 1,
+		}))
+	else
+		for _, frame in ipairs(frames) do
+			table.insert(listChildren, Roact.createElement("Frame", {
+				LayoutOrder = frame.index,
+				Size = UDim2.new(1, 0, 0, 32),
+				BackgroundColor3 = Color3.new(1, 1, 1),
+				BackgroundTransparency = 0.96,
+				BorderSizePixel = 0,
+			}, {
+				Roact.createElement("UICorner", {
+					CornerRadius = UDim.new(0, 4),
+				}),
+				Roact.createElement("TextLabel", {
+					Text = "#" .. tostring(frame.index) .. " " .. frame.signature,
+					Font = "Gotham",
+					TextSize = 10,
+					TextColor3 = Color3.new(1, 1, 1),
+					TextXAlignment = "Left",
+					TextTruncate = "AtEnd",
+					Size = UDim2.new(1, -12, 0, 14),
+					Position = UDim2.new(0, 6, 0, 3),
+					BackgroundTransparency = 1,
+				}),
+				Roact.createElement("TextLabel", {
+					Text = tostring(frame.source),
+					Font = "Gotham",
+					TextSize = 9,
+					TextColor3 = Color3.new(1, 1, 1),
+					TextTransparency = 0.45,
+					TextXAlignment = "Left",
+					TextTruncate = "AtEnd",
+					Size = UDim2.new(1, -12, 0, 12),
+					Position = UDim2.new(0, 6, 0, 17),
+					BackgroundTransparency = 1,
+				}),
+			}))
+		end
+	end
 	return Roact.createElement(Container, {
 		size = lowerSize,
 		position = lowerPosition,
+		clipChildren = true,
 	}, {
 		Roact.createElement(SidePanel.TitleBar, {
 			caption = "Traceback",
@@ -3264,6 +3899,14 @@ local function Traceback()
 				return setLowerHidden(not lowerHidden)
 			end,
 		}),
+		not lowerHidden and Roact.createElement("ScrollingFrame", {
+			Size = UDim2.new(1, -16, 1, -44),
+			Position = UDim2.new(0, 8, 0, 38),
+			CanvasSize = UDim2.new(0, 0, 0, math.max(#frames, 1) * 36 + 8),
+			ScrollBarThickness = 2,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+		}, listChildren),
 	})
 end
 local default = pure(Traceback)
@@ -3967,14 +4610,16 @@ local DISPLAY_ORDER = 6
 local SIDE_PANEL_WIDTH = 280
 local TOPBAR_OFFSET = (game:GetService("GuiService"):GetGuiInset())
 local IS_LOADED = "__REMOTESPY_IS_LOADED__"
+local IS_UNHOOK = "__REMOTESPY_UNHOOK__"
 local IS_ELEVATED = loadstring ~= nil
 local HAS_FILE_ACCESS = readfile ~= nil
-local IS_ACRYLIC_ENABLED = true
+local IS_ACRYLIC_ENABLED = false
 return {
 	DISPLAY_ORDER = DISPLAY_ORDER,
 	SIDE_PANEL_WIDTH = SIDE_PANEL_WIDTH,
 	TOPBAR_OFFSET = TOPBAR_OFFSET,
 	IS_LOADED = IS_LOADED,
+	IS_UNHOOK = IS_UNHOOK,
 	IS_ELEVATED = IS_ELEVATED,
 	HAS_FILE_ACCESS = HAS_FILE_ACCESS,
 	IS_ACRYLIC_ENABLED = IS_ACRYLIC_ENABLED,
@@ -4031,15 +4676,35 @@ local store = TS.import(script, script.Parent, "store")
 local getFunctionScript = TS.import(script, script.Parent, "utils", "function-util").getFunctionScript
 local getInstanceId = TS.import(script, script.Parent, "utils", "instance-util").getInstanceId
 local makeSelectRemoteLog = TS.import(script, script.Parent, "reducers", "remote-log", "selectors").makeSelectRemoteLog
+local IS_UNHOOK = TS.import(script, script.Parent, "constants").IS_UNHOOK
+local setGlobal = TS.import(script, script.Parent, "utils", "global-util").setGlobal
 
 local CALLER_STACK_LEVEL = if KRNL_LOADED then 6 else 4
 
 local FireServer = Instance.new("RemoteEvent").FireServer
+local okUnreliable, unreliableInstance = pcall(Instance.new, "UnreliableRemoteEvent")
+local UnreliableFireServer = if okUnreliable and unreliableInstance then unreliableInstance.FireServer else nil
 local InvokeServer = Instance.new("RemoteFunction").InvokeServer
 local IsA = game.IsA
 
+local wrapClosure = newcclosure or function(fn)
+	return fn
+end
+local isExecutorCaller = checkcaller or function()
+	return false
+end
+local safeCloneRef = cloneref or function(inst)
+	return inst
+end
+
 local refs = {}
+local connections = {}
+local hookedCallbacks = setmetatable({}, { __mode = "k" })
+local debugIdToRemote = setmetatable({}, { __mode = "v" })
 local selectRemoteLog = makeSelectRemoteLog()
+
+local blockedRemotes = {}
+local ignoredRemotes = {}
 
 if not hookfunction then
 	return
@@ -4051,61 +4716,341 @@ if not getcallingscript then
 	end
 end
 
-local function onReceive(self, params, returns)
+local storeConn = store.changed(function(state)
+	return state.remoteLog
+end, function(remoteLog)
+	if remoteLog then
+		blockedRemotes = remoteLog.blocked or {}
+		ignoredRemotes = remoteLog.ignored or {}
+	end
+end)
+if storeConn then
+	table.insert(connections, storeConn)
+end
+
+local function isBlocked(remote)
+	return blockedRemotes[getInstanceId(remote)] == true
+end
+
+local function isIgnored(remote)
+	return ignoredRemotes[getInstanceId(remote)] == true
+end
+
+local function dispatchSignal(remote, scriptObj, callback, traceback, params, returns, direction, meta)
+	if isIgnored(remote) then
+		return
+	end
+	local signal = logger.createOutgoingSignal(remote, scriptObj, callback, traceback, params, returns, direction, meta)
+	local remoteId = getInstanceId(remote)
+
+	if store.get(function(state)
+		return selectRemoteLog(state, remoteId)
+	end) then
+		store.dispatch(logger.pushOutgoingSignal(remoteId, signal))
+	else
+		local remoteLog = logger.createRemoteLog(remote, signal)
+		store.dispatch(logger.pushRemoteLog(remoteLog))
+	end
+end
+
+local function onReceive(self, params, returns, direction, meta)
+	if not self or isIgnored(self) then
+		return
+	end
 	local traceback = {}
-	local callback = debug.info(CALLER_STACK_LEVEL, "f")
+	local callback = if direction ~= "incoming" then debug.info(CALLER_STACK_LEVEL, "f") else nil
 
-	local level, fn = 4, callback
-
-	while fn do
-		table.insert(traceback, fn)
-		level = level + 1
-		fn = debug.info(level, "f")
+	if callback then
+		local level, fn = 4, callback
+		while fn do
+			table.insert(traceback, fn)
+			level = level + 1
+			fn = debug.info(level, "f")
+		end
 	end
 
-	task.defer(function()
-		local script = getcallingscript() or (callback and getFunctionScript(callback))
-		local signal = logger.createOutgoingSignal(self, script, callback, traceback, params, returns)
-		local remoteId = getInstanceId(self)
+	local callerScript = if direction ~= "incoming" then (getcallingscript() or (callback and getFunctionScript(callback))) else nil
 
-		if store.get(function(state)
-			return selectRemoteLog(state, remoteId)
-		end) then
-			store.dispatch(logger.pushOutgoingSignal(remoteId, signal))
-		else
-			local remoteLog = logger.createRemoteLog(self, signal)
-			store.dispatch(logger.pushRemoteLog(remoteLog))
-		end
+	task.defer(function()
+		dispatchSignal(self, callerScript, callback, traceback, params, returns, direction, meta)
 	end)
 end
 
--- Hooks
+local function wrapIncomingEvent(remote)
+	if not getconnections then
+		local conn = remote.OnClientEvent:Connect(function(...)
+			if store.isActive() and not isIgnored(remote) then
+				onReceive(remote, table.pack(...), nil, "incoming", { blocked = isBlocked(remote) })
+			end
+		end)
+		table.insert(connections, conn)
+		return
+	end
 
-refs.FireServer = hookfunction(FireServer, function(self, ...)
-	if self and store.isActive() and typeof(self) == "Instance" and self:IsA("RemoteEvent") then
-		onReceive(self, { ... })
+	local ok, conns = pcall(getconnections, remote.OnClientEvent)
+	if not ok or type(conns) ~= "table" then
+		return
+	end
+
+	for _, conn in ipairs(conns) do
+		local fn = conn.Function
+		if type(fn) == "function" and not hookedCallbacks[fn] then
+			hookedCallbacks[fn] = true
+			local origFn
+			origFn = hookfunction(fn, wrapClosure(function(...)
+				if store.isActive() and not isIgnored(remote) then
+					local blocked = isBlocked(remote)
+					local params = table.pack(...)
+					task.defer(function()
+						dispatchSignal(remote, getFunctionScript(origFn), origFn, { origFn }, params, nil, "incoming", { blocked = blocked })
+					end)
+					if blocked then
+						return
+					end
+				end
+				return origFn(...)
+			end))
+		end
+	end
+end
+
+local function wrapIncomingInvoke(remote, fn)
+	if type(fn) ~= "function" or hookedCallbacks[fn] then
+		return fn
+	end
+	local wrapped
+	wrapped = function(...)
+		if store.isActive() and not isIgnored(remote) then
+			local blocked = isBlocked(remote)
+			local params = table.pack(...)
+			if blocked then
+				task.defer(function()
+					dispatchSignal(remote, getFunctionScript(fn), fn, { fn }, params, nil, "incoming", { blocked = true })
+				end)
+				return nil
+			end
+			local returns = table.pack(fn(...))
+			task.defer(function()
+				dispatchSignal(remote, getFunctionScript(fn), fn, { fn }, params, returns, "incoming", { blocked = false })
+			end)
+			return table.unpack(returns, 1, returns.n)
+		end
+		return fn(...)
+	end
+	hookedCallbacks[wrapped] = true
+	return wrapped
+end
+
+local function registerRemote(inst)
+	if typeof(inst) ~= "Instance" then
+		return
+	end
+	pcall(function()
+		debugIdToRemote[inst:GetDebugId()] = safeCloneRef(inst)
+	end)
+	if IsA(inst, "RemoteEvent") or IsA(inst, "UnreliableRemoteEvent") then
+		wrapIncomingEvent(inst)
+	elseif IsA(inst, "RemoteFunction") and getcallbackvalue then
+		local ok, cb = pcall(getcallbackvalue, inst, "OnClientInvoke")
+		if ok and type(cb) == "function" and not hookedCallbacks[cb] then
+			pcall(function()
+				inst.OnClientInvoke = wrapIncomingInvoke(inst, cb)
+			end)
+		end
+	end
+end
+
+for _, inst in ipairs(game:GetDescendants()) do
+	if typeof(inst) == "Instance" and (IsA(inst, "RemoteEvent") or IsA(inst, "UnreliableRemoteEvent") or IsA(inst, "RemoteFunction")) then
+		registerRemote(inst)
+	end
+end
+
+table.insert(connections, game.DescendantAdded:Connect(function(inst)
+	if typeof(inst) == "Instance" and (IsA(inst, "RemoteEvent") or IsA(inst, "UnreliableRemoteEvent") or IsA(inst, "RemoteFunction")) then
+		task.defer(registerRemote, inst)
+	end
+end))
+
+-- Actor (Parallel Luau) Interception
+local commChannel
+local hookedActors = setmetatable({}, { __mode = "k" })
+
+local function setupActor(actor, channelId)
+	if hookedActors[actor] or not run_on_actor then
+		return
+	end
+	hookedActors[actor] = true
+	local actorName = actor.Name
+	local payload = [[
+		local channelId, actorName = ...
+		local channel = get_comm_channel(channelId)
+		if not channel then return end
+		local wrap = newcclosure or function(f) return f end
+		local isCaller = checkcaller or function() return false end
+		local IsA = game.IsA
+		local oldNamecall
+		oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+			if not isCaller() and typeof(self) == "Instance" then
+				local method = getnamecallmethod()
+				if (method == "FireServer" and (IsA(self, "RemoteEvent") or IsA(self, "UnreliableRemoteEvent"))) or (method == "InvokeServer" and IsA(self, "RemoteFunction")) then
+					local args = table.pack(...)
+					local ok, debugId = pcall(function() return self:GetDebugId() end)
+					pcall(function()
+						channel:Fire({
+							debugId = if ok then debugId else nil,
+							fullName = self:GetFullName(),
+							actorName = actorName,
+							method = method,
+							params = args,
+						})
+					end)
+				end
+			end
+			return oldNamecall(self, ...)
+		end))
+	]]
+	pcall(run_on_actor, actor, payload, channelId)
+end
+
+if getactors and run_on_actor and create_comm_channel then
+	local ok, channelId, channel = pcall(create_comm_channel)
+	if ok and channel then
+		commChannel = channel
+		table.insert(connections, channel.Event:Connect(function(data)
+			if not store.isActive() or type(data) ~= "table" then
+				return
+			end
+			local remote = if data.debugId then debugIdToRemote[data.debugId] else nil
+			if not remote then
+				for _, inst in ipairs(game:GetDescendants()) do
+					if (IsA(inst, "RemoteEvent") or IsA(inst, "UnreliableRemoteEvent") or IsA(inst, "RemoteFunction")) then
+						local okId, dId = pcall(function()
+							return inst:GetDebugId()
+						end)
+						if okId and dId == data.debugId then
+							remote = inst
+							debugIdToRemote[dId] = safeCloneRef(inst)
+							break
+						end
+					end
+				end
+			end
+			if remote then
+				dispatchSignal(remote, nil, nil, {}, data.params or {}, nil, "outgoing", {
+					isActor = true,
+					actorName = data.actorName or "Actor",
+				})
+			end
+		end))
+		for _, actor in ipairs(getactors()) do
+			setupActor(actor, channelId)
+		end
+		table.insert(connections, game.DescendantAdded:Connect(function(inst)
+			if typeof(inst) == "Instance" and IsA(inst, "Actor") then
+				setupActor(inst, channelId)
+			end
+		end))
+	end
+end
+
+-- Outgoing & OnClientInvoke Hooks
+
+refs.FireServer = hookfunction(FireServer, wrapClosure(function(self, ...)
+	if not isExecutorCaller() and store.isActive() and typeof(self) == "Instance" and IsA(self, "RemoteEvent") then
+		local blocked = isBlocked(self)
+		onReceive(self, table.pack(...), nil, "outgoing", { blocked = blocked })
+		if blocked then
+			return
+		end
 	end
 	return refs.FireServer(self, ...)
-end)
+end))
 
-refs.InvokeServer = hookfunction(InvokeServer, function(self, ...)
-	if self and store.isActive() and typeof(self) == "Instance" and self:IsA("RemoteFunction") then
-		onReceive(self, { ... })
+if UnreliableFireServer then
+	refs.UnreliableFireServer = hookfunction(UnreliableFireServer, wrapClosure(function(self, ...)
+		if not isExecutorCaller() and store.isActive() and typeof(self) == "Instance" and IsA(self, "UnreliableRemoteEvent") then
+			local blocked = isBlocked(self)
+			onReceive(self, table.pack(...), nil, "outgoing", { blocked = blocked })
+			if blocked then
+				return
+			end
+		end
+		return refs.UnreliableFireServer(self, ...)
+	end))
+end
+
+refs.InvokeServer = hookfunction(InvokeServer, wrapClosure(function(self, ...)
+	if not isExecutorCaller() and store.isActive() and typeof(self) == "Instance" and IsA(self, "RemoteFunction") then
+		local blocked = isBlocked(self)
+		local params = table.pack(...)
+		if blocked then
+			onReceive(self, params, nil, "outgoing", { blocked = true })
+			return nil
+		end
+		local returns = table.pack(refs.InvokeServer(self, ...))
+		onReceive(self, params, returns, "outgoing", { blocked = false })
+		return table.unpack(returns, 1, returns.n)
 	end
 	return refs.InvokeServer(self, ...)
-end)
+end))
 
-refs.__namecall = hookmetamethod(game, "__namecall", function(self, ...)
-	local method = getnamecallmethod()
-
-	if
-		(store.isActive() and method == "FireServer" and IsA(self, "RemoteEvent")) or
-		(store.isActive() and method == "InvokeServer" and IsA(self, "RemoteFunction"))
-	then
-		onReceive(self, { ... })
+refs.__namecall = hookmetamethod(game, "__namecall", wrapClosure(function(self, ...)
+	if not isExecutorCaller() and store.isActive() and typeof(self) == "Instance" then
+		local method = getnamecallmethod()
+		if method == "FireServer" and (IsA(self, "RemoteEvent") or IsA(self, "UnreliableRemoteEvent")) then
+			local blocked = isBlocked(self)
+			onReceive(self, table.pack(...), nil, "outgoing", { blocked = blocked })
+			if blocked then
+				return
+			end
+		elseif method == "InvokeServer" and IsA(self, "RemoteFunction") then
+			local blocked = isBlocked(self)
+			local params = table.pack(...)
+			if blocked then
+				onReceive(self, params, nil, "outgoing", { blocked = true })
+				return nil
+			end
+			local returns = table.pack(refs.__namecall(self, ...))
+			onReceive(self, params, returns, "outgoing", { blocked = false })
+			return table.unpack(returns, 1, returns.n)
+		end
 	end
 
 	return refs.__namecall(self, ...)
+end))
+
+refs.__newindex = hookmetamethod(game, "__newindex", wrapClosure(function(self, key, value)
+	if not isExecutorCaller() and store.isActive() and typeof(self) == "Instance" and IsA(self, "RemoteFunction") and key == "OnClientInvoke" and type(value) == "function" then
+		value = wrapIncomingInvoke(self, value)
+	end
+	return refs.__newindex(self, key, value)
+end))
+
+setGlobal(IS_UNHOOK, function()
+	for _, conn in ipairs(connections) do
+		if typeof(conn) == "RBXScriptConnection" then
+			conn:Disconnect()
+		elseif type(conn) == "table" and conn.disconnect then
+			conn:disconnect()
+		end
+	end
+	table.clear(connections)
+	if refs.FireServer then
+		pcall(hookfunction, FireServer, refs.FireServer)
+	end
+	if UnreliableFireServer and refs.UnreliableFireServer then
+		pcall(hookfunction, UnreliableFireServer, refs.UnreliableFireServer)
+	end
+	if refs.InvokeServer then
+		pcall(hookfunction, InvokeServer, refs.InvokeServer)
+	end
+	if refs.__namecall then
+		pcall(hookmetamethod, game, "__namecall", refs.__namecall)
+	end
+	if refs.__newindex then
+		pcall(hookmetamethod, game, "__newindex", refs.__newindex)
+	end
 end)
  end, _env("RemoteSpy.receiver"))() end)
 
@@ -4189,7 +5134,7 @@ local initialState = {
 		},
 		navigateNext = {
 			id = "navigateNext",
-			disabled = false,
+			disabled = true,
 			active = false,
 		},
 		copy = {
@@ -4204,6 +5149,21 @@ local initialState = {
 		},
 		delete = {
 			id = "delete",
+			disabled = true,
+			active = false,
+		},
+		replay = {
+			id = "replay",
+			disabled = true,
+			active = false,
+		},
+		block = {
+			id = "block",
+			disabled = true,
+			active = false,
+		},
+		ignore = {
+			id = "ignore",
 			disabled = true,
 			active = false,
 		},
@@ -4390,6 +5350,37 @@ local function toggleSignalSelected(remote, id)
 		id = id,
 	}
 end
+local function toggleBlockRemote(id)
+	return {
+		type = "TOGGLE_BLOCK_REMOTE",
+		id = id,
+	}
+end
+local function toggleIgnoreRemote(id)
+	return {
+		type = "TOGGLE_IGNORE_REMOTE",
+		id = id,
+	}
+end
+local function setSearchQuery(query)
+	return {
+		type = "SET_SEARCH_QUERY",
+		query = query,
+	}
+end
+local function setFilterDirection(direction)
+	return {
+		type = "SET_FILTER_DIRECTION",
+		direction = direction,
+	}
+end
+local function setScriptViewer(title, source)
+	return {
+		type = "SET_SCRIPT_VIEWER",
+		title = title,
+		source = source,
+	}
+end
 return {
 	pushRemoteLog = pushRemoteLog,
 	removeRemoteLog = removeRemoteLog,
@@ -4399,6 +5390,11 @@ return {
 	setRemoteSelected = setRemoteSelected,
 	setSignalSelected = setSignalSelected,
 	toggleSignalSelected = toggleSignalSelected,
+	toggleBlockRemote = toggleBlockRemote,
+	toggleIgnoreRemote = toggleIgnoreRemote,
+	setSearchQuery = setSearchQuery,
+	setFilterDirection = setFilterDirection,
+	setScriptViewer = setScriptViewer,
 }
  end, _env("RemoteSpy.reducers.remote-log.actions"))() end)
 
@@ -4409,6 +5405,14 @@ return nil
 _module("reducer", "ModuleScript", "RemoteSpy.reducers.remote-log.reducer", "RemoteSpy.reducers.remote-log", function () return setfenv(function() -- Compiled with roblox-ts v1.3.3
 local initialState = {
 	logs = {},
+	blocked = {},
+	ignored = {},
+	searchQuery = "",
+	filterDirection = "all",
+	scriptViewer = {
+		title = "Select a signal or click Inspect Script",
+		source = "-- Select any signal in a remote log and click 'Copy Code' or 'Inspect Script'.",
+	},
 }
 local function remoteLogReducer(state, action)
 	if state == nil then
@@ -4453,6 +5457,13 @@ local function remoteLogReducer(state, action)
 			end
 			-- ▲ ReadonlyArray.filter ▲
 			_object[_left] = _newValue
+			if state.remoteSelected == action.id then
+				_object.remoteSelected = nil
+			end
+			if state.remoteForSignalSelected == action.id then
+				_object.signalSelected = nil
+				_object.remoteForSignalSelected = nil
+			end
 			return _object
 		end
 		if _exp == "PUSH_OUTGOING_SIGNAL" then
@@ -4469,7 +5480,7 @@ local function remoteLogReducer(state, action)
 					local _array_1 = log.outgoing
 					table.move(_array_1, 1, #_array_1, _length + 1, _array)
 					local outgoing = _array
-					if #outgoing > 80 then
+					if #outgoing > 100 then
 						outgoing[#outgoing] = nil
 					end
 					local _object_1 = {}
@@ -4586,6 +5597,59 @@ local function remoteLogReducer(state, action)
 			_object.remoteForSignalSelected = if signalSelected ~= nil then action.remote else nil
 			return _object
 		end
+		if _exp == "TOGGLE_BLOCK_REMOTE" then
+			local _object = {}
+			for _k, _v in pairs(state) do
+				_object[_k] = _v
+			end
+			local nextBlocked = {}
+			for _k, _v in pairs(state.blocked) do
+				nextBlocked[_k] = _v
+			end
+			nextBlocked[action.id] = if nextBlocked[action.id] then nil else true
+			_object.blocked = nextBlocked
+			return _object
+		end
+		if _exp == "TOGGLE_IGNORE_REMOTE" then
+			local _object = {}
+			for _k, _v in pairs(state) do
+				_object[_k] = _v
+			end
+			local nextIgnored = {}
+			for _k, _v in pairs(state.ignored) do
+				nextIgnored[_k] = _v
+			end
+			nextIgnored[action.id] = if nextIgnored[action.id] then nil else true
+			_object.ignored = nextIgnored
+			return _object
+		end
+		if _exp == "SET_SEARCH_QUERY" then
+			local _object = {}
+			for _k, _v in pairs(state) do
+				_object[_k] = _v
+			end
+			_object.searchQuery = action.query or ""
+			return _object
+		end
+		if _exp == "SET_FILTER_DIRECTION" then
+			local _object = {}
+			for _k, _v in pairs(state) do
+				_object[_k] = _v
+			end
+			_object.filterDirection = action.direction or "all"
+			return _object
+		end
+		if _exp == "SET_SCRIPT_VIEWER" then
+			local _object = {}
+			for _k, _v in pairs(state) do
+				_object[_k] = _v
+			end
+			_object.scriptViewer = {
+				title = action.title or "Script",
+				source = action.source or "",
+			}
+			return _object
+		end
 		return state
 	until true
 end
@@ -4600,6 +5664,41 @@ local createSelector = TS.import(script, TS.getModule(script, "@rbxts", "roselec
 local selectRemoteLogs = function(state)
 	return state.remoteLog.logs
 end
+local selectBlockedRemotes = function(state)
+	return state.remoteLog.blocked
+end
+local selectIgnoredRemotes = function(state)
+	return state.remoteLog.ignored
+end
+local selectSearchQuery = function(state)
+	return state.remoteLog.searchQuery
+end
+local selectFilterDirection = function(state)
+	return state.remoteLog.filterDirection
+end
+local selectScriptViewer = function(state)
+	return state.remoteLog.scriptViewer
+end
+local selectFilteredRemoteLogIds = createSelector({ selectRemoteLogs, selectSearchQuery, selectFilterDirection }, function(logs, query, dir)
+	local q = string.lower(query or "")
+	local ids = {}
+	for _, log in ipairs(logs) do
+		local matchesQuery = q == "" or string.find(string.lower(log.object.Name), q, 1, true) ~= nil
+		if matchesQuery then
+			if dir == "all" then
+				table.insert(ids, log.id)
+			else
+				for _, sig in ipairs(log.outgoing) do
+					if (sig.direction or "outgoing") == dir then
+						table.insert(ids, log.id)
+						break
+					end
+				end
+			end
+		end
+	end
+	return ids
+end)
 local selectRemoteLogIds = createSelector({ selectRemoteLogs }, function(logs)
 	local _arg0 = function(log)
 		return log.id
@@ -4714,6 +5813,12 @@ end, selectSignalIdSelected }, function(outgoing, id)
 end)
 return {
 	selectRemoteLogs = selectRemoteLogs,
+	selectBlockedRemotes = selectBlockedRemotes,
+	selectIgnoredRemotes = selectIgnoredRemotes,
+	selectSearchQuery = selectSearchQuery,
+	selectFilterDirection = selectFilterDirection,
+	selectScriptViewer = selectScriptViewer,
+	selectFilteredRemoteLogIds = selectFilteredRemoteLogIds,
 	selectRemoteLogIds = selectRemoteLogIds,
 	selectRemoteLogsOutgoing = selectRemoteLogsOutgoing,
 	selectRemoteIdSelected = selectRemoteIdSelected,
@@ -4737,15 +5842,17 @@ local stringifyFunctionSignature = TS.import(script, script.Parent.Parent.Parent
 local nextId = 0
 local function createRemoteLog(object, signal)
 	local id = getInstanceId(object)
-	local remoteType = if object:IsA("RemoteEvent") then TabType.Event else TabType.Function
+	local isEvent = object:IsA("RemoteEvent") or object:IsA("UnreliableRemoteEvent")
+	local remoteType = if isEvent then TabType.Event else TabType.Function
 	return {
 		id = id,
 		object = object,
 		type = remoteType,
+		isUnreliable = object:IsA("UnreliableRemoteEvent"),
 		outgoing = if signal then { signal } else {},
 	}
 end
-local function createOutgoingSignal(object, caller, callback, traceback, parameters, returns)
+local function createOutgoingSignal(object, caller, callback, traceback, parameters, returns, direction, meta)
 	local _object = {}
 	local _left = "id"
 	local _original = nextId
@@ -4760,11 +5867,18 @@ local function createOutgoingSignal(object, caller, callback, traceback, paramet
 	_object.returns = returns
 	_object.caller = caller
 	_object.callback = callback
-	_object.traceback = traceback
+	_object.traceback = traceback or {}
+	_object.direction = direction or "outgoing"
+	_object.isActor = if meta then meta.isActor == true else false
+	_object.actorName = if meta then meta.actorName else nil
+	_object.blocked = if meta then meta.blocked == true else false
 	return _object
 end
 local function stringifySignalTraceback(signal)
-	local _exp = signal.traceback
+	local _exp = signal.traceback or {}
+	if #_exp == 0 then
+		return { "(no stack trace available)" }
+	end
 	-- ▼ ReadonlyArray.map ▼
 	local _newValue = table.create(#_exp)
 	for _k, _v in ipairs(_exp) do
@@ -4845,11 +5959,18 @@ local function setActiveTab(id)
 		id = id,
 	}
 end
+local function navigateTab(delta)
+	return {
+		type = "NAVIGATE_TAB",
+		delta = delta,
+	}
+end
 return {
 	pushTab = pushTab,
 	deleteTab = deleteTab,
 	moveTab = moveTab,
 	setActiveTab = setActiveTab,
+	navigateTab = navigateTab,
 }
  end, _env("RemoteSpy.reducers.tab-group.actions"))() end)
 
@@ -4881,6 +6002,8 @@ local createTabColumn = TS.import(script, script.Parent, "utils").createTabColum
 local initialState = {
 	tabs = { createTabColumn("home", "Home", TabType.Home, false) },
 	activeTab = "home",
+	history = { "home" },
+	historyIndex = 1,
 }
 local function tabGroupReducer(state, action)
 	if state == nil then
@@ -4952,6 +6075,17 @@ local function tabGroupReducer(state, action)
 				_result_1 = state.activeTab
 			end
 			_object[_left_1] = _result_1
+			local nextHistory = {}
+			for _, hid in ipairs(state.history or { "home" }) do
+				if hid ~= action.id and nextHistory[#nextHistory] ~= hid then
+					table.insert(nextHistory, hid)
+				end
+			end
+			if #nextHistory == 0 then
+				nextHistory = { _result_1 }
+			end
+			_object.history = nextHistory
+			_object.historyIndex = #nextHistory
 			return _object
 		end
 		if _exp == "MOVE_TAB" then
@@ -4987,7 +6121,42 @@ local function tabGroupReducer(state, action)
 				_object[_k] = _v
 			end
 			_object.activeTab = action.id
+			if state.activeTab ~= action.id then
+				local history = state.history or { "home" }
+				local idx = state.historyIndex or #history
+				local nextHistory = {}
+				for i = 1, idx do
+					table.insert(nextHistory, history[i])
+				end
+				table.insert(nextHistory, action.id)
+				_object.history = nextHistory
+				_object.historyIndex = #nextHistory
+			end
 			return _object
+		end
+		if _exp == "NAVIGATE_TAB" then
+			local history = state.history or { "home" }
+			local idx = math.clamp((state.historyIndex or 1) + action.delta, 1, #history)
+			local targetId = history[idx]
+			if targetId then
+				local exists = false
+				for _, t in ipairs(state.tabs) do
+					if t.id == targetId then
+						exists = true
+						break
+					end
+				end
+				if exists then
+					local _object = {}
+					for _k, _v in pairs(state) do
+						_object[_k] = _v
+					end
+					_object.activeTab = targetId
+					_object.historyIndex = idx
+					return _object
+				end
+			end
+			return state
 		end
 		return state
 	until true
@@ -5103,6 +6272,13 @@ local makeSelectTabOffset = function()
 	end)
 	return selectTabOffset
 end
+local selectCanNavigatePrevious = function(state)
+	return (state.tabGroup.historyIndex or 1) > 1
+end
+local selectCanNavigateNext = function(state)
+	local history = state.tabGroup.history or {}
+	return (state.tabGroup.historyIndex or 1) < #history
+end
 return {
 	selectTabGroup = selectTabGroup,
 	selectTabs = selectTabs,
@@ -5116,6 +6292,8 @@ return {
 	selectTabType = selectTabType,
 	makeSelectTabsBefore = makeSelectTabsBefore,
 	makeSelectTabOffset = makeSelectTabOffset,
+	selectCanNavigatePrevious = selectCanNavigatePrevious,
+	selectCanNavigateNext = selectCanNavigateNext,
 }
  end, _env("RemoteSpy.reducers.tab-group.selectors"))() end)
 
@@ -5398,44 +6576,96 @@ local transformers = {
 	CFrame = function(value)
 		return "CFrame.new(" .. (table.concat({ value:GetComponents() }, ", ") .. ")")
 	end,
+	UDim = function(value)
+		return "UDim.new(" .. (tostring(value.Scale) .. (", " .. (tostring(value.Offset) .. ")")))
+	end,
+	Rect = function(value)
+		return "Rect.new(" .. (tostring(value.Min.X) .. (", " .. (tostring(value.Min.Y) .. (", " .. (tostring(value.Max.X) .. (", " .. (tostring(value.Max.Y) .. ")")))))))
+	end,
+	EnumItem = function(value)
+		return tostring(value)
+	end,
+	Enum = function(value)
+		return "Enum." .. tostring(value)
+	end,
+	Enums = function()
+		return "Enum"
+	end,
+	buffer = function(value)
+		local raw = buffer.tostring(value)
+		local escaped = string.gsub(raw, ".", function(ch)
+			local byte = string.byte(ch)
+			return if byte >= 32 and byte <= 126 and byte ~= 34 and byte ~= 92 then ch else string.format("\\%03d", byte)
+		end)
+		return 'buffer.fromstring("' .. escaped .. '")'
+	end,
 }
-function codify(value, level)
+function codify(value, level, visited)
 	if level == nil then
 		level = 0
 	end
-	local transformer = transformers[typeof(value)]
+	visited = visited or {}
+	local valueType = typeof(value)
+	if valueType == "table" then
+		if visited[value] then
+			return '"[Cyclic Table]"'
+		end
+		visited[value] = true
+		local encoded = if level == -1 then codifyTableFlat(value, visited) else codifyTable(value, level + 1, visited)
+		visited[value] = nil
+		return encoded
+	end
+	local transformer = transformers[valueType]
 	if transformer then
 		return transformer(value, level)
 	else
-		return tostring(value) .. (" --[[" .. (typeof(value) .. " not supported]]"))
+		return string.format("%q", "[" .. valueType .. ": " .. tostring(value) .. "]")
 	end
 end
-function codifyTable(object, level)
+function codifyTable(object, level, visited)
 	if level == nil then
 		level = 0
 	end
+	visited = visited or {}
 	local lines = {}
 	local indent = string.rep("	", level + 1)
-	for key, value in pairs(object) do
-		if type(value) == "function" or type(value) == "thread" then
-			continue
+	local count = if type(object.n) == "number" then object.n else nil
+	if count then
+		for i = 1, count do
+			local _arg0 = indent .. ("[" .. (tostring(i) .. ("] = " .. codify(object[i], level, visited))))
+			table.insert(lines, _arg0)
 		end
-		local _arg0 = indent .. ("[" .. (codify(key, level) .. ("] = " .. codify(value, level))))
-		table.insert(lines, _arg0)
+	else
+		for key, value in pairs(object) do
+			if type(value) == "function" or type(value) == "thread" then
+				continue
+			end
+			local _arg0 = indent .. ("[" .. (codify(key, level, visited) .. ("] = " .. codify(value, level, visited))))
+			table.insert(lines, _arg0)
+		end
 	end
 	if #lines == 0 then
 		return "{}"
 	end
 	return "{\n" .. (table.concat(lines, ",\n") .. ("\n" .. (string.sub(indent, 1, -2) .. "}")))
 end
-function codifyTableFlat(object)
+function codifyTableFlat(object, visited)
+	visited = visited or {}
 	local lines = {}
-	for key, value in pairs(object) do
-		if type(value) == "function" or type(value) == "thread" then
-			continue
+	local count = if type(object.n) == "number" then object.n else nil
+	if count then
+		for i = 1, count do
+			local _arg0 = "[" .. (tostring(i) .. ("] = " .. codify(object[i], -1, visited)))
+			table.insert(lines, _arg0)
 		end
-		local _arg0 = "[" .. (codify(key, -1) .. ("] = " .. codify(value, -1)))
-		table.insert(lines, _arg0)
+	else
+		for key, value in pairs(object) do
+			if type(value) == "function" or type(value) == "thread" then
+				continue
+			end
+			local _arg0 = "[" .. (codify(key, -1, visited) .. ("] = " .. codify(value, -1, visited)))
+			table.insert(lines, _arg0)
+		end
 	end
 	if #lines == 0 then
 		return "{}"
@@ -5460,33 +6690,51 @@ return {
 
 _module("function-util", "ModuleScript", "RemoteSpy.utils.function-util", "RemoteSpy.utils", function () return setfenv(function() -- Compiled with roblox-ts v1.3.3
 local function describeFunction(fn)
-	if debug.getinfo then
-		local info = debug.getinfo(fn)
-		local _object = {
-			name = if info.name == "" or info.name == nil then "(anonymous)" else info.name,
-			source = info.short_src,
+	if type(fn) ~= "function" then
+		return {
+			name = "(unknown)",
+			source = "[none]",
+			parameters = 0,
+			variadic = false,
 		}
-		local _left = "parameters"
-		local _condition = info.numparams
-		if _condition == nil then
-			_condition = 0
-		end
-		_object[_left] = _condition
-		_object.variadic = if info.is_vararg == 1 then true else false
-		return _object
 	end
-	local name = debug.info(fn, "n")
-	local source = debug.info(fn, "s")
-	local parameters, variadic = debug.info(fn, "a")
+	if debug.getinfo then
+		local ok, info = pcall(debug.getinfo, fn)
+		if ok and info then
+			local _object = {
+				name = if info.name == "" or info.name == nil then "(anonymous)" else info.name,
+				source = info.short_src or "[C]",
+			}
+			local _left = "parameters"
+			local _condition = info.numparams
+			if _condition == nil then
+				_condition = 0
+			end
+			_object[_left] = _condition
+			_object.variadic = if info.is_vararg == 1 then true else false
+			return _object
+		end
+	end
+	local name, source, parameters, variadic = debug.info(fn, "nsa")
 	return {
 		name = if name == "" or name == nil then "(anonymous)" else name,
-		source = source,
-		parameters = parameters,
-		variadic = variadic,
+		source = source or "[C]",
+		parameters = parameters or 0,
+		variadic = variadic or false,
 	}
 end
 local function getFunctionScript(fn)
-	return rawget(getfenv(fn), "script")
+	if type(fn) ~= "function" then
+		return nil
+	end
+	if iscclosure and iscclosure(fn) then
+		return nil
+	end
+	local ok, env = pcall(getfenv, fn)
+	if ok and type(env) == "table" then
+		return rawget(env, "script")
+	end
+	return nil
 end
 local function stringifyFunctionSignature(fn)
 	local description = describeFunction(fn)
@@ -5542,21 +6790,31 @@ return {
  end, _env("RemoteSpy.utils.global-util"))() end)
 
 _module("instance-util", "ModuleScript", "RemoteSpy.utils.instance-util", "RemoteSpy.utils", function () return setfenv(function() -- Compiled with roblox-ts v1.3.3
-local idsByObject = {}
-local objectsById = {}
+local idsByObject = setmetatable({}, { __mode = "k" })
+local objectsById = setmetatable({}, { __mode = "v" })
 local nextId = 0
-local hasSpecialCharacters = function(str)
-	return (string.match(str, "[a-zA-Z0-9_]+")) ~= str
+local safeCloneRef = cloneref or function(inst)
+	return inst
+end
+local LUAU_KEYWORDS = {
+	["and"] = true, ["break"] = true, ["do"] = true, ["else"] = true, ["elseif"] = true,
+	["end"] = true, ["false"] = true, ["for"] = true, ["function"] = true, ["if"] = true,
+	["in"] = true, ["local"] = true, ["nil"] = true, ["not"] = true, ["or"] = true,
+	["repeat"] = true, ["return"] = true, ["then"] = true, ["true"] = true, ["until"] = true, ["while"] = true,
+}
+local isValidIdentifier = function(str)
+	return not LUAU_KEYWORDS[str] and string.match(str, "^[a-zA-Z_][a-zA-Z0-9_]*$") ~= nil
 end
 local function getInstanceId(object)
-	if not (idsByObject[object] ~= nil) then
+	local ref = safeCloneRef(object)
+	if idsByObject[ref] == nil then
 		local _original = nextId
 		nextId += 1
 		local id = "instance-" .. tostring(_original)
-		idsByObject[object] = id
-		objectsById[id] = object
+		idsByObject[ref] = id
+		objectsById[id] = ref
 	end
-	return idsByObject[object]
+	return idsByObject[ref]
 end
 local function getInstanceFromId(id)
 	return objectsById[id]
@@ -5573,13 +6831,13 @@ local function getInstancePath(object)
 			elseif current.Parent == game then
 				path = ":GetService(" .. (string.format("%q", current.ClassName) .. (")" .. path))
 			else
-				path = if hasSpecialCharacters(current.Name) then "[" .. (string.format("%q", current.Name) .. ("]" .. path)) else "." .. (current.Name .. path)
+				path = if isValidIdentifier(current.Name) then "." .. (current.Name .. path) else "[" .. (string.format("%q", current.Name) .. ("]" .. path))
 			end
 			current = current.Parent
 		end
 	until not current
 	if not isInDataModel then
-		path = "(nil)" .. path
+		return string.format("getnilinstance(%q, %q)", object.Name, object.ClassName)
 	end
 	path = string.gsub(path, '^game:GetService%("Workspace"%)', "workspace")
 	return path
